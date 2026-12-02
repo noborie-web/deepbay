@@ -150,6 +150,8 @@ export interface SupplierCheckResult {
   price_collapsed: number
   // 即決価格が消えて落札しないと買えなくなった件数(売り切れと同じ扱い)
   auction_only: number
+  // 同じ商品の別の出品(二重出品・別セラー)も在庫0にした件数
+  sibling_unavailable: number
   /** 未検証のまま取り下げられていたが、確認したら購入できたので戻した件数 */
   restored: number
   /** 上記のItemID(呼び出し側がeBayの在庫を1に戻す) */
@@ -294,6 +296,7 @@ export async function checkSupplierListings(
     unverified_delisted: 0,
     price_collapsed: 0,
     auction_only: 0,
+    sibling_unavailable: 0,
     restored: 0,
     restored_item_ids: [],
     items: [],
@@ -471,6 +474,10 @@ export async function checkSupplierListings(
     let supplierPriceJpy: number | null | undefined
     let supplierDiff: SupplierDiffKind[] | undefined
     let skipCheckedAtUpdate = false
+    // 仕入先を実際に確認して「買えない」と分かったときだけ true。
+    // 「確認できないまま時間切れ」の取り下げ(下)は、仕入先の状態が分かって
+    // いないので、同じ商品の他の出品へは広げない。
+    let confirmedGone = false
 
     // Yahoo!フリマは商品ページの取得が約15件/15分/IPに制限される(実測)。1回の
     // 実行では FLEA_SUPPLIER_CHECK_PER_RUN 件だけ確認し、残りは次回に回す
@@ -667,6 +674,7 @@ export async function checkSupplierListings(
     // しまうのを防ぐため取り下げ対象(在庫0)にする。
     // 「確認を試みた日時(supplier_checked_at)」ではなく「実際に確認できた
     // 日時(supplier_verified_at)」を基準にする。
+    if (outcome === 'unavailable') confirmedGone = true
     if (outcome === 'skipped' && delistOnUnverified) {
       const lastVerified = listing.supplier_verified_at ?? listing.supplier_checked_at ?? listing.fetched_at
       if (lastVerified) {
@@ -750,6 +758,43 @@ export async function checkSupplierListings(
       // 1件の更新失敗で、残りの仕入れ元チェックを中断しない。
       result.failed += 1
       continue
+    }
+
+    // 本番で確認した遅れ(2026-12-02): 同じ商品を2つのeBay出品に出していた商品で、
+    // 仕入先が買えなくなったと分かって片方を取り下げた後も、もう片方は
+    // 約25時間そのまま販売中だった。チェックは出品1件ずつを古い順に回すので、
+    // 順番が来るまでは仕入先が同じでも気づけない(メルカリは一巡に約33時間)。
+    // 仕入先の状態は商品に対して1つなので、確認できた「買えない」は同じ商品の
+    // 他の出品にもそのまま当てはまる。同じ回で在庫0にして取り下げ対象に載せる。
+    if (outcome === 'unavailable' && confirmedGone) {
+      try {
+        const siblingUpdate: Record<string, unknown> = {
+          quantity: 0,
+          supplier_checked_at: checkedAt,
+          supplier_verified_at: checkedAt,
+        }
+        if (supplierDiff !== undefined) {
+          siblingUpdate.supplier_title = supplierTitle ?? null
+          siblingUpdate.supplier_price_jpy = supplierPriceJpy ?? null
+          siblingUpdate.supplier_diff = supplierDiff
+          siblingUpdate.supplier_diff_detected_at = supplierDiff.length > 0 ? checkedAt : null
+        }
+        const { data: zeroed, error: siblingError } = await db
+          .from('inventory_active_listings')
+          .update(siblingUpdate)
+          .eq('user_id', userId)
+          .eq('product_id', listing.product_id)
+          .neq('id', listing.id)
+          .is('delisted_at', null)
+          .or('quantity.gt.0,quantity.is.null')
+          .select('id')
+        if (siblingError) throw new Error(siblingError.message)
+        result.sibling_unavailable += Array.isArray(zeroed) ? zeroed.length : 0
+      } catch (error) {
+        // 広げられなくても、その出品自身の判定は済んでいる。順番が来たときに
+        // 通常どおり確認される。
+        console.warn('[supplier-check] sibling listings not updated:', error instanceof Error ? error.message : error)
+      }
     }
 
     if (newPurchasePriceJpy !== undefined && newEbayPrice !== undefined) {

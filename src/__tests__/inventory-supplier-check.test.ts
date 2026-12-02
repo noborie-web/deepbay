@@ -51,6 +51,9 @@ function makeDatabase(options: {
   }>
   failingUpdateIds?: string[]
   failingProductUpdateIds?: string[]
+  // 同じ商品に紐づく、まだ生きている別の出品(二重出品・別セラー)
+  siblings?: Array<{ id: string; product_id: string }>
+  failingSiblingUpdate?: boolean
 }) {
   const calls: QueryState[] = []
 
@@ -60,8 +63,18 @@ function makeDatabase(options: {
       payload: state.payload ? { ...state.payload } : undefined,
       filters: [...state.filters],
     })
+    if (state.operation === 'update' && state.table === 'inventory_active_listings'
+      && state.filters.some(([column]) => column === 'product_id')) {
+      const productId = state.filters.find(([column]) => column === 'product_id')?.[1]
+      const exceptId = state.filters.find(([column, operator]) => column === 'id' && operator === 'neq')?.[2]
+      if (options.failingSiblingUpdate) return { data: null, error: { message: 'sibling update failed' } }
+      return {
+        data: (options.siblings ?? []).filter(row => row.product_id === productId && row.id !== exceptId),
+        error: null,
+      }
+    }
     if (state.operation === 'update') {
-      const idFilter = state.filters.find(([column]) => column === 'id')?.[1]
+      const idFilter = state.filters.find(([column]) => column === 'id' && state.filters.every(f => f[1] !== 'neq' || true))?.[1]
       const id = String(idFilter)
       if (state.table === 'inventory_active_listings') {
         return {
@@ -102,6 +115,8 @@ function makeDatabase(options: {
         eq(column: string, value: unknown) { state.filters.push([column, value]); return query },
         not(column: string, operator: string, value: unknown) { state.filters.push([column, operator, value]); return query },
         gt(column: string, value: unknown) { state.filters.push([column, 'gt', value]); return query },
+        neq(column: string, value: unknown) { state.filters.push([column, 'neq', value]); return query },
+        is(column: string, value: unknown) { state.filters.push([column, 'is', value]); return query },
         or(expr: string) { state.filters.push([expr, 'or', null]); return query },
         in(column: string, value: unknown) { state.filters.push([column, 'in', value]); return query },
         order(column: string, orderOptions: Record<string, unknown>) {
@@ -120,8 +135,15 @@ function makeDatabase(options: {
   return { db, calls }
 }
 
+// 出品1件ごとの更新。同じ商品の別出品への一括更新(product_id で絞る)は含めない。
 function updateCalls(calls: QueryState[], table = 'inventory_active_listings') {
-  return calls.filter(call => call.table === table && call.operation === 'update')
+  return calls.filter(call => call.table === table && call.operation === 'update'
+    && !call.filters.some(([column]) => column === 'product_id' && table === 'inventory_active_listings'))
+}
+
+function siblingUpdateCalls(calls: QueryState[]) {
+  return calls.filter(call => call.table === 'inventory_active_listings' && call.operation === 'update'
+    && call.filters.some(([column]) => column === 'product_id'))
 }
 
 // ユーザー要望(2026-09-23): 仕入先のタイトルが変わったら別商品に差し替えられた
@@ -985,5 +1007,120 @@ describe('タイトル変更での取り下げ', () => {
 
     expect(result).toMatchObject({ guarded: 1, price_recalculated: 0 })
     expect(updateCalls(calls, 'products')).toHaveLength(0)
+  })
+})
+
+
+// 本番で確認した遅れ(2026-12-02): 同じ商品を2つのeBay出品に出していた商品で、
+// 仕入先が落札済みのオークションになり、片方は取り下げられたが、もう片方は
+// 約25時間そのまま販売中だった(仕入先チェックは出品1件ずつ古い順に回り、
+// メルカリは一巡に約33時間かかる)。仕入先の状態は商品に対して1つなので、
+// 確認できた「買えない」は同じ商品の他の出品にも当てはめる。
+describe('同じ商品の別の出品への波及', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-02T00:00:00.000Z'))
+    mocks.findScraper.mockReset().mockReturnValue({ siteKey: 'mercari' })
+    mocks.scrapeUrl.mockReset()
+    mocks.fetchUsdJpyRate.mockReset().mockResolvedValue({ rate: 150, date: '2026-12-02' })
+  })
+  afterEach(() => { vi.useRealTimers() })
+
+  const PRODUCT = {
+    id: 'product-1', source_url: 'https://jp.mercari.com/item/m1',
+    original_title: 'お値下げしました 鉄コン筋クリート クロ&シロ', original_price: 16500,
+    purchase_price_jpy: 10000, ebay_price: 200.37, pricing_jpy_per_usd: 150,
+  }
+
+  it('仕入先が買えなくなっていたら、同じ商品の他の出品も同じ回で在庫0にする', async () => {
+    const { db, calls } = makeDatabase({
+      listings: [{ id: 'listing-a', product_id: 'product-1', ebay_item_id: '860186049898' }],
+      products: [PRODUCT],
+      siblings: [{ id: 'listing-b', product_id: 'product-1' }, { id: 'listing-other', product_id: 'product-2' }],
+    })
+    mocks.scrapeUrl.mockResolvedValue([{ availability: 'available', title: '吉*郎様 お値下げしました 鉄コン筋クリート クロ&シロ', price: 10300 }])
+
+    // 本番と同じく、タイトルが差し替えられたら取り下げる設定(既定)で確認する
+    const result = await checkSupplierListings(db as never, 'user-1', undefined, { delistOnTitleChange: true })
+
+    expect(result.unavailable).toBe(1)
+    expect(result.sibling_unavailable).toBe(1)
+    const sibling = siblingUpdateCalls(calls)
+    expect(sibling).toHaveLength(1)
+    // 自分自身は除き、取り下げ済みの出品には触れない
+    expect(sibling[0].filters).toEqual(expect.arrayContaining([
+      ['product_id', 'product-1'], ['id', 'neq', 'listing-a'], ['delisted_at', 'is', null],
+    ]))
+    // 取り下げの条件(仕入先を確認した証拠)を満たすよう、確認日時も入れる
+    expect(sibling[0].payload).toMatchObject({
+      quantity: 0,
+      supplier_checked_at: '2026-12-02T00:00:00.000Z',
+      supplier_verified_at: '2026-12-02T00:00:00.000Z',
+      supplier_title: '吉*郎様 お値下げしました 鉄コン筋クリート クロ&シロ',
+    })
+  })
+
+  it('仕入先が買える状態なら、他の出品には触れない', async () => {
+    const { db, calls } = makeDatabase({
+      listings: [{ id: 'listing-a', product_id: 'product-1' }],
+      products: [PRODUCT],
+      siblings: [{ id: 'listing-b', product_id: 'product-1' }],
+    })
+    mocks.scrapeUrl.mockResolvedValue([{ availability: 'available', title: PRODUCT.original_title, price: 10000 }])
+
+    const result = await checkSupplierListings(db as never, 'user-1')
+
+    expect(result.unavailable).toBe(0)
+    expect(result.sibling_unavailable).toBe(0)
+    expect(siblingUpdateCalls(calls)).toHaveLength(0)
+  })
+
+  it('仕入先を確認できなかった(429)ときは、他の出品に広げない', async () => {
+    const { db, calls } = makeDatabase({
+      listings: [{ id: 'listing-a', product_id: 'product-1' }],
+      products: [PRODUCT],
+      siblings: [{ id: 'listing-b', product_id: 'product-1' }],
+    })
+    mocks.scrapeUrl.mockRejectedValue(new Error('HTTP 429'))
+
+    const result = await checkSupplierListings(db as never, 'user-1')
+
+    expect(result.rate_limited).toBe(1)
+    expect(siblingUpdateCalls(calls)).toHaveLength(0)
+  })
+
+  it('確認できないまま時間切れで取り下げる出品は、商品全体の判定ではないので広げない', async () => {
+    const { db, calls } = makeDatabase({
+      listings: [{ id: 'listing-a', product_id: 'product-1' }],
+      products: [PRODUCT],
+      siblings: [{ id: 'listing-b', product_id: 'product-1' }],
+    })
+    mocks.scrapeUrl.mockRejectedValue(new Error('network down'))
+
+    const result = await checkSupplierListings(db as never, 'user-1', undefined, {
+      delistOnUnverified: true, unverifiedDelistHours: 1,
+    })
+
+    // 検証できないまま1時間を超えていれば自身は取り下げ対象になるが、
+    // 他の出品へは広げない(仕入先の状態は分かっていない)
+    expect(siblingUpdateCalls(calls)).toHaveLength(0)
+    expect(result.sibling_unavailable).toBe(0)
+  })
+
+  it('広げる更新に失敗しても、その出品自身の判定は残る', async () => {
+    const { db, calls } = makeDatabase({
+      listings: [{ id: 'listing-a', product_id: 'product-1' }],
+      products: [PRODUCT],
+      siblings: [{ id: 'listing-b', product_id: 'product-1' }],
+      failingSiblingUpdate: true,
+    })
+    mocks.scrapeUrl.mockResolvedValue([{ availability: 'sold_out' }])
+
+    const result = await checkSupplierListings(db as never, 'user-1')
+
+    expect(result.unavailable).toBe(1)
+    expect(result.failed).toBe(0)
+    expect(result.sibling_unavailable).toBe(0)
+    expect(updateCalls(calls)[0].payload).toMatchObject({ quantity: 0 })
   })
 })
