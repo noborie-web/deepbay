@@ -7,10 +7,18 @@ import { runQuickSupplierCheck } from '@/lib/inventory-quick-check'
 // 1,000件の一巡に2週間以上かかるため。
 // Yahoo!フリマは専用の flea-check(12件/15分)が担当するので対象外。
 // 仕入先URLが無い商品(source_site='ebay')も対象外。
-export const maxDuration = 60
+//
+// 実測(2026-12-02): 1回40件・予算40秒で、実際に確認できるのは平均29件(残りは
+// 時間切れで次回へ)。メルカリ・ヤフオク4,378件の一巡に約33〜37時間かかり、
+// 仕入先が買えなくなってから取り下げるまでに最大その時間がかかっていた。
+// VercelをProにして関数の上限が300秒になったので、1回100件・予算150秒に広げる
+// (一巡は約11時間になる見込み)。メルカリへのアクセスが約3.5倍になるので、
+// まず控えめにし、429が増えないか見ながら上げる。429は売り切れ扱いにせず
+// 次回に回すので、制限されても誤って取り下げることはない。
+export const maxDuration = 300
 
-const BATCH = 40
-const TIME_BUDGET_MS = 40_000
+const BATCH = 100
+const TIME_BUDGET_MS = 150_000
 const EXCLUDED_SITES = ['yahoo_flea', 'ebay']
 
 export async function GET(req: NextRequest) {
