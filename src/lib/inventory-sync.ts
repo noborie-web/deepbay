@@ -1082,9 +1082,28 @@ async function loadPendingCsvProducts(
     .limit(SKU_DISCOVERY_MAX_PER_RUN)
   if (ownedError) throw new Error(ownedError.message)
 
+  // ユーザー報告(2026-12-09): 古い出品レポートの取り込みで在庫の行が消え、
+  // 「出品中」のまま管理から外れた商品(ItemIDは持っている)。上の2つは
+  // ItemIDが無い商品だけを対象にするので、ここで別に拾ってSKUで探し直す。
+  const untracked: PendingCsvProduct[] = []
+  if (typeof db.rpc === 'function') {
+    const { data, error: untrackedError } = await db.rpc('kakehashi_untracked_listed_products', {
+      p_user: userId,
+      p_limit: SKU_DISCOVERY_MAX_PER_RUN,
+    })
+    if (untrackedError) {
+      console.warn('[inventory-sync] untracked listing lookup failed:', untrackedError.message)
+    } else {
+      for (const row of (data ?? []) as Array<{ id: string; listed_at: string }>) {
+        const listedAt = new Date(row.listed_at)
+        if (Number.isFinite(listedAt.getTime())) untracked.push({ id: row.id, exportedAt: listedAt })
+      }
+    }
+  }
+
   // 新しい順に、重複を除いて上限まで
   const merged = new Map<string, PendingCsvProduct>()
-  for (const row of [...toRows(owned), ...toRows(orphans)]) {
+  for (const row of [...toRows(owned), ...toRows(orphans), ...untracked]) {
     if (!merged.has(row.id)) merged.set(row.id, row)
   }
   return Array.from(merged.values())
@@ -1095,6 +1114,42 @@ async function loadPendingCsvProducts(
 /** 商品IDから出品CSVのCustomLabel(SKU)を作る。listing-export と同じ形式。 */
 export function skuForProductId(productId: string): string {
   return `kakehashi_${productId.replace(/-/g, '_')}`
+}
+
+/** SKUで見つけた終了済みの出品を、まだ「出品中」の商品に反映する。 */
+async function markEndedPendingProducts(
+  db: SupabaseClient,
+  userId: string,
+  ended: InventoryListingInput[],
+  pendingIds: Set<string>,
+): Promise<void> {
+  const soldIds: string[] = []
+  const delistedIds: string[] = []
+  for (const item of ended) {
+    const productId = extractProductIdFromCustomLabel(item.customLabel)
+    if (!productId || !pendingIds.has(productId)) continue
+    if ((item.quantitySold ?? 0) > 0) soldIds.push(productId)
+    else delistedIds.push(productId)
+  }
+  const now = new Date().toISOString()
+  for (const chunk of chunked(soldIds)) {
+    const { error } = await db
+      .from('products')
+      .update({ listing_status: 'sold', sold_at: now, updated_at: now })
+      .eq('user_id', userId)
+      .eq('listing_status', 'listed')
+      .in('id', chunk)
+    if (error) throw new Error(`Product sold state update failed: ${error.message}`)
+  }
+  for (const chunk of chunked(delistedIds)) {
+    const { error } = await db
+      .from('products')
+      .update({ listing_status: 'delisted', updated_at: now })
+      .eq('user_id', userId)
+      .eq('listing_status', 'listed')
+      .in('id', chunk)
+    if (error) throw new Error(`Product delisted state update failed: ${error.message}`)
+  }
 }
 
 /**
@@ -1147,6 +1202,10 @@ export async function discoverListingsBySku(
       const active = scan.items.filter((item) => !item.listingStatus || item.listingStatus === 'Active')
       const stored = await storeInventoryListings(db, userId, active, options)
       discovered += stored.matched
+      // 管理から外れていた商品のうち、eBay側で終了していたものは、商品の状態も
+      // 終了にする(「出品中」のまま残すと、同じSKUを毎回探し続ける)。
+      const ended = scan.items.filter((item) => item.listingStatus && item.listingStatus !== 'Active')
+      await markEndedPendingProducts(db, userId, ended, new Set(pending.map((row) => row.id)))
       if (scan.truncated) { truncated = true; break }
     }
 
