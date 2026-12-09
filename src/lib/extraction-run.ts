@@ -6,6 +6,7 @@ import { adjustedJpyRate, loadPricingModel } from '@/lib/inventory-pricing'
 import { calcProfit, DEFAULT_AUTO_PRICING, validateProfitParams } from '@/lib/pricing'
 import { matchesVeroBrandInTitle } from '@/lib/product-exclusion'
 import { buildExtractionName } from '@/lib/extraction-name'
+import { buildExtractionMemo } from '@/lib/extraction-memo'
 
 interface AutoPricingSetting {
   profit_rate?: number | string | null
@@ -206,11 +207,12 @@ export async function runScrape(
     // 重複判定を出品セラーごとに行うため、この抽出の出品セラーを取得する。
     const { data: extractionRow } = await supabase
       .from('extractions')
-      .select('seller_account_id, name')
+      .select('seller_account_id, name, memo')
       .eq('id', extractionId)
       .single()
     const sellerAccountId: string | null = extractionRow?.seller_account_id ?? null
     const existingName: string = (extractionRow?.name as string | null) ?? ''
+    const existingMemo: string = (extractionRow?.memo as string | null) ?? ''
 
     // 「最初に接続したセラー」かどうか(在庫管理の ownsUnassignedProducts と
     // 同じ規約)。出品セラーが設定されていない抽出は従来どおり全商品と比較する。
@@ -922,6 +924,9 @@ export async function runScrape(
       ? null
       : buildExtractionName(url, scrapedList as Array<{ category?: string | null }>)
 
+    // ユーザー要望(2026-12-09): メモが空なら、メルカリの検索条件を入れる。
+    const autoMemo = existingMemo.trim() ? null : buildExtractionMemo(url)
+
     await Promise.all([
       supabase
         .from('extractions')
@@ -931,6 +936,7 @@ export async function runScrape(
           extracted_at: new Date().toISOString(),
           exclusion_summary: mergedSummary,
           ...(autoName ? { name: autoName } : {}),
+          ...(autoMemo ? { memo: autoMemo } : {}),
         })
         .eq('id', extractionId),
       supabase.rpc('increment_extraction_used', { user_id: userId }),
