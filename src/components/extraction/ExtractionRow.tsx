@@ -245,7 +245,7 @@ export default function ExtractionRow({ extraction, enrichPending, onViewResult,
             />
           ) : (
             <>
-              {memo && <span className="truncate max-w-[100px]" title={memo}>{memo}</span>}
+              {memo && <span className="line-clamp-2 max-w-[220px] break-words" title={memo}>{memo}</span>}
               <button
                 aria-label="メモを編集"
                 onClick={startEditingMemo}
