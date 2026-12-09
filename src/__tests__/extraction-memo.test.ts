@@ -22,8 +22,19 @@ describe('buildExtractionMemo', () => {
     expect(buildExtractionMemo(`${BASE}keyword=a&price_max=9000`)).toBe('a / 〜¥9,000')
   })
 
-  it('メルカリ以外・条件なし・URLでないものは null', () => {
-    expect(buildExtractionMemo('https://auctions.yahoo.co.jp/search/search?p=a')).toBeNull()
+  it('ヤフオクはキーワード・除外・価格・状態を読み取る', () => {
+    const url = `https://auctions.yahoo.co.jp/search/search?p=${encodeURIComponent('レア')}&ve=${encodeURIComponent('ジャンク')}&min=5000&max=50000&istatus=1%2C2&fixed=1`
+    expect(buildExtractionMemo(url)).toBe('レア / -ジャンク / ¥5,000〜50,000 / 未使用・中古')
+  })
+
+  it('Yahoo!フリマはパスのキーワード・価格・状態・売り切れを読み取る', () => {
+    const url = `https://paypayfleamarket.yahoo.co.jp/search/${encodeURIComponent('メガドライブ ソフト')}?open=1&minPrice=5000&maxPrice=50000&conditions=NEW,USED20&sold=1`
+    expect(buildExtractionMemo(url)).toBe('メガドライブ ソフト / ¥5,000〜50,000 / 新品、未使用・目立った傷や汚れなし / 売り切れ')
+  })
+
+  it('対象外のサイト・条件なし・URLでないものは null', () => {
+    expect(buildExtractionMemo('https://example.com/search?keyword=a')).toBeNull()
+    expect(buildExtractionMemo('https://auctions.yahoo.co.jp/category/list/2084064354?auccat=2084064354')).toBeNull()
     expect(buildExtractionMemo(`${BASE}category_id=139973`)).toBeNull()
     expect(buildExtractionMemo('amazon:asin-list:317')).toBeNull()
   })

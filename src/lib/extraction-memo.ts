@@ -39,8 +39,72 @@ export function buildExtractionMemo(url: string): string | null {
   } catch {
     return null
   }
-  if (!/(^|\.)mercari\.com$/i.test(parsed.hostname)) return null
+  if (/(^|\.)mercari\.com$/i.test(parsed.hostname)) return buildMercariMemo(parsed.searchParams)
+  if (/(^|\.)auctions\.yahoo\.co\.jp$/i.test(parsed.hostname)) return buildYahooAuctionMemo(parsed.searchParams)
+  if (/(^|\.)paypayfleamarket\.yahoo\.co\.jp$/i.test(parsed.hostname)) return buildYahooFleaMemo(parsed)
+  return null
+}
+
+// ヤフオク: p/va=キーワード、ve=除外、min/max=価格、istatus=1:未使用 2:中古
+function buildYahooAuctionMemo(params: URLSearchParams): string | null {
+  const parts: string[] = []
+  const keyword = clean(params.get('p') ?? params.get('va'))
+  if (keyword) parts.push(keyword)
+  const exclude = clean(params.get('ve'))
+  if (exclude) parts.push(`-${exclude}`)
+  const price = priceLabel(params.get('min'), params.get('max'))
+  if (price) parts.push(price)
+  const states = params
+    .getAll('istatus')
+    .flatMap((value) => value.split(','))
+    .map((value) => ({ '1': '未使用', '2': '中古' })[value.trim()])
+    .filter((name): name is string => Boolean(name))
+  if (states.length > 0) parts.push(Array.from(new Set(states)).join('・'))
+  return finish(parts)
+}
+
+// Yahoo!フリマ: キーワードはパス(/search/キーワード)、minPrice/maxPrice、
+// conditions=NEW,USED10,... 、sold=1 で売り切れ
+const FLEA_CONDITION_LABELS: Record<string, string> = {
+  NEW: '新品、未使用',
+  USED10: '未使用に近い',
+  USED20: '目立った傷や汚れなし',
+  USED40: 'やや傷や汚れあり',
+  USED60: '傷や汚れあり',
+  USED80: '全体的に状態が悪い',
+}
+
+function buildYahooFleaMemo(parsed: URL): string | null {
   const params = parsed.searchParams
+  const parts: string[] = []
+  let keyword = ''
+  const match = parsed.pathname.match(/^\/search\/([^/]+)/)
+  if (match) {
+    try {
+      keyword = clean(decodeURIComponent(match[1]))
+    } catch {
+      keyword = ''
+    }
+  }
+  if (keyword) parts.push(keyword)
+  const price = priceLabel(params.get('minPrice'), params.get('maxPrice'))
+  if (price) parts.push(price)
+  const conditions = (params.get('conditions') ?? '')
+    .split(',')
+    .map((value) => FLEA_CONDITION_LABELS[value.trim()])
+    .filter((name): name is string => Boolean(name))
+  if (conditions.length > 0) parts.push(Array.from(new Set(conditions)).join('・'))
+  if (params.get('sold') === '1') parts.push('売り切れ')
+  return finish(parts)
+}
+
+function finish(parts: string[]): string | null {
+  if (parts.length === 0) return null
+  const memo = parts.join(' / ')
+  return memo.length > MAX_MEMO_LENGTH ? `${memo.slice(0, MAX_MEMO_LENGTH - 1)}…` : memo
+}
+
+function buildMercariMemo(params: URLSearchParams): string | null {
 
   const parts: string[] = []
 
@@ -73,9 +137,7 @@ export function buildExtractionMemo(url: string): string | null {
     parts.push(Array.from(new Set(statuses)).map((value) => STATUS_LABELS[value]).join('・'))
   }
 
-  if (parts.length === 0) return null
-  const memo = parts.join(' / ')
-  return memo.length > MAX_MEMO_LENGTH ? `${memo.slice(0, MAX_MEMO_LENGTH - 1)}…` : memo
+  return finish(parts)
 }
 
 function clean(value: string | null): string {
