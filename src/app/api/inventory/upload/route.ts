@@ -10,6 +10,8 @@ import {
   resolveInventoryProductId,
 } from '@/lib/inventory'
 import { applyListingStateToProducts } from '@/lib/inventory-sync'
+import { newestStartTimeMs, rowsListedAfterReport } from '@/lib/inventory-upload-keep'
+import { selectAllRows } from '@/lib/db-chunk'
 import { EBAY_SITES, isEbaySiteKey } from '@/lib/ebay-sites'
 
 function admin() {
@@ -239,6 +241,35 @@ export async function POST(req: NextRequest) {
     }, { status: 422 })
   }
 
+  // レポートより後に出品された行は消さずに残す(古いレポートの取り込みで
+  // 新しい出品が管理から外れる事故の対策。理由は inventory-upload-keep.ts)。
+  // 取得に失敗したら、削除の前に中断する。
+  let keepRows: Array<Record<string, unknown>> = []
+  const reportNewest = newestStartTimeMs(listings)
+  if (reportNewest !== null) {
+    try {
+      const existing = await selectAllRows<{ ebay_item_id: string | null; start_time: string | null }>(() => {
+        let query = db.from('inventory_active_listings').select('*').eq('user_id', user.id)
+        if (sellerAccountId) query = query.eq('seller_account_id', sellerAccountId).eq('site_id', site.siteId)
+        return query.order('ebay_item_id')
+      })
+      keepRows = rowsListedAfterReport(
+        existing,
+        new Set(listings.map((l) => String(l.ebayItemId))),
+        reportNewest,
+      ) as Array<Record<string, unknown>>
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      await db.from('inventory_runs').update({
+        status: 'failed', error_message: `既存の在庫の確認に失敗しました: ${message}`,
+        items_total: listings.length, items_matched: matched, finished_at: now,
+      }).eq('id', runId)
+      return NextResponse.json({
+        error: `既存の在庫の確認に失敗したため取り込みを中止しました（既存の在庫管理は変更していません）: ${message}`,
+      }, { status: 500 })
+    }
+  }
+
   // ここまで来て初めて、入れ替える範囲を削除する。
   // セラー(とサイト)を指定した場合は、その範囲だけを置き換える。
   let clearQuery = db
@@ -271,6 +302,20 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  // 残した行を戻す(ここで失敗しても、消した行は再取り込みで戻せるよう中断を返す)
+  for (let i = 0; i < keepRows.length; i += CHUNK) {
+    const { error: keepErr } = await db
+      .from('inventory_active_listings')
+      .upsert(keepRows.slice(i, i + CHUNK), { onConflict: 'user_id,ebay_item_id' })
+    if (keepErr) {
+      await db.from('inventory_runs').update({
+        status: 'failed', error_message: `残す出品の書き戻しに失敗しました: ${keepErr.message}`,
+        items_total: listings.length, items_matched: matched, finished_at: now,
+      }).eq('id', runId)
+      return NextResponse.json({ error: `残す出品の書き戻しに失敗しました: ${keepErr.message}` }, { status: 500 })
+    }
+  }
+
   // 商品レコードが無い出品は、反映先の商品が存在しないので対象外
   await applyListingStateToProducts(db, user.id, rows
     .filter((row): row is typeof row & { product_id: string } => row.product_id !== null)
@@ -285,9 +330,9 @@ export async function POST(req: NextRequest) {
     status: 'completed',
     items_total: listings.length,
     items_matched: matched,
-    result_summary: { unmanaged },
+    result_summary: { unmanaged, kept_newer_than_report: keepRows.length },
     finished_at: now,
   }).eq('id', runId)
 
-  return NextResponse.json({ ok: true, total: listings.length, matched, unmanaged })
+  return NextResponse.json({ ok: true, total: listings.length, matched, unmanaged, kept: keepRows.length })
 }
