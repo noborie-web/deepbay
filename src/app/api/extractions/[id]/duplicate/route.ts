@@ -257,6 +257,25 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     }]
   })
 
+  // 本番で起きた事故(2026-12-11): 変換した複製は「CSVに出していない」扱いの
+  // ままだったので削除防止が効かず、抽出ごと削除されると、eBayに出品中の
+  // 3,386件が仕入先の分からない状態になり在庫チェックの対象から外れた。
+  // CSVの対応表を返す＝出品に使うので、ここでCSV出力済みにする。
+  // 記録できなければ対応表は返さない(削除できる状態のまま出品させない)。
+  const targetIds = sourceProducts.flatMap(product => existing.get(String(product.source_url))?.id ?? [])
+  const exportedAt = new Date().toISOString()
+  for (let index = 0; index < targetIds.length; index += CHUNK_SIZE) {
+    const { error } = await db
+      .from('products')
+      .update({ listing_csv_exported_at: exportedAt })
+      .eq('user_id', user.id)
+      .in('id', targetIds.slice(index, index + CHUNK_SIZE))
+      .is('listing_csv_exported_at', null)
+    if (error) {
+      return NextResponse.json({ error: `出品の記録に失敗しました。もう一度お試しください: ${error.message}` }, { status: 500 })
+    }
+  }
+
   return NextResponse.json({
     ok: true,
     extraction_id: createdExtractionId,

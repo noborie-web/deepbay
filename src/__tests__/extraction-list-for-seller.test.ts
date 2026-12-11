@@ -54,6 +54,7 @@ interface Options {
   /** 複製先セラーが既に持っている商品(仕入先URLで突き合わせる) */
   existing?: Array<Record<string, unknown>>
   insertError?: { message: string }
+  updateError?: { message: string }
 }
 
 function makeDb(options: Options = {}) {
@@ -62,6 +63,7 @@ function makeDb(options: Options = {}) {
     from(table: string) {
       let columns = ''
       let payload: unknown = null
+      let updating: Record<string, unknown> | null = null
       const q: Record<string, unknown> = {}
       q.select = (cols?: string) => { columns = cols ?? ''; return q }
       q.eq = () => q
@@ -76,8 +78,11 @@ function makeDb(options: Options = {}) {
         data: table === 'extractions' ? SOURCE : SELLER, error: null,
       })
       q.single = async () => ({ data: { id: 'ext-new' }, error: null })
-      q.in = () => q
+      q.in = (_c: string, values: unknown) => { if (updating) calls.push({ table, op: 'update', payload: { ...updating, ids: values } }); return q }
+      q.update = (values: Record<string, unknown>) => { updating = values; return q }
+      q.is = () => q
       q.then = (resolve: (v: unknown) => void) => {
+        if (updating) return resolve({ data: null, error: options.updateError ?? null })
         if (payload && options.insertError) return resolve({ data: null, error: options.insertError })
         if (payload) {
           const rows = (payload as Array<Record<string, unknown>>).map((row, index) => ({
@@ -171,6 +176,29 @@ describe('別セラーへ出品用に変換する', () => {
     // 新しい抽出も商品も作らない
     expect(calls.some(c => c.op === 'insert')).toBe(false)
     expect(convertWith(json).csv).toContain('"kakehashi_already_1"')
+  })
+
+  // 2026-12-11: 複製が削除できる状態のままだったため、抽出の削除で
+  // 出品中のUK 3,386件が在庫チェックの対象から外れた。
+  it('対応表を返すときは、複製をCSV出力済みにして削除を防ぐ', async () => {
+    const { db, calls } = makeDb()
+    mocks.createServiceClient.mockReturnValue(db)
+
+    await POST(request(BASE), { params })
+
+    const marked = calls.find(c => c.op === 'update')?.payload as Record<string, unknown>
+    expect(marked.ids).toEqual(['new-0'])
+    expect(marked.listing_csv_exported_at).toEqual(expect.any(String))
+  })
+
+  it('記録に失敗したら対応表を返さない', async () => {
+    const { db } = makeDb({ updateError: { message: 'timeout' } })
+    mocks.createServiceClient.mockReturnValue(db)
+
+    const res = await POST(request(BASE), { params })
+
+    expect(res.status).toBe(500)
+    expect((await res.json()).replacements).toBeUndefined()
   })
 
   it('サイトを渡さなければ複製だけ行う', async () => {
