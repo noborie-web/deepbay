@@ -40,14 +40,15 @@ export function buildExtractionMemo(url: string, categoryLabel?: string | null):
     return null
   }
   if (/(^|\.)mercari\.com$/i.test(parsed.hostname)) return buildMercariMemo(parsed.searchParams, categoryLabel)
-  if (/(^|\.)auctions\.yahoo\.co\.jp$/i.test(parsed.hostname)) return buildYahooAuctionMemo(parsed.searchParams)
-  if (/(^|\.)paypayfleamarket\.yahoo\.co\.jp$/i.test(parsed.hostname)) return buildYahooFleaMemo(parsed)
+  if (/(^|\.)auctions\.yahoo\.co\.jp$/i.test(parsed.hostname)) return buildYahooAuctionMemo(parsed.searchParams, categoryLabel)
+  if (/(^|\.)paypayfleamarket\.yahoo\.co\.jp$/i.test(parsed.hostname)) return buildYahooFleaMemo(parsed, categoryLabel)
   return null
 }
 
 // ヤフオク: p/va=キーワード、ve=除外、min/max=価格、istatus=1:未使用 2:中古
-function buildYahooAuctionMemo(params: URLSearchParams): string | null {
+function buildYahooAuctionMemo(params: URLSearchParams, categoryLabel?: string | null): string | null {
   const parts: string[] = []
+  if (categoryLabel) parts.push(categoryLabel)
   const keyword = clean(params.get('p') ?? params.get('va'))
   if (keyword) parts.push(keyword)
   const exclude = clean(params.get('ve'))
@@ -74,9 +75,10 @@ const FLEA_CONDITION_LABELS: Record<string, string> = {
   USED80: '全体的に状態が悪い',
 }
 
-function buildYahooFleaMemo(parsed: URL): string | null {
+function buildYahooFleaMemo(parsed: URL, categoryLabel?: string | null): string | null {
   const params = parsed.searchParams
   const parts: string[] = []
+  if (categoryLabel) parts.push(categoryLabel)
   let keyword = ''
   const match = parsed.pathname.match(/^\/search\/([^/]+)/)
   if (match) {
@@ -173,4 +175,50 @@ function labelsFor(
     .filter((name): name is string => Boolean(name))
   if (names.length === 0) return null
   return Array.from(new Set(names)).join('・')
+}
+
+// ヤフオク・Yahoo!フリマは取得した商品がカテゴリの階層を持つので、そこから
+// 名前を作る。カテゴリで絞った検索のときだけ付ける。階層は全商品に共通する
+// 部分を使う(上の階層で検索すると、下の階層は商品ごとに違うため)。
+export function yahooCategoryLabel(
+  url: string,
+  products: Array<{ sourceUrl?: string; categoryPath?: string[]; rawData?: unknown }>,
+): string | null {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return null
+  }
+  const params = parsed.searchParams
+  const isAuction = /(^|\.)auctions\.yahoo\.co\.jp$/i.test(parsed.hostname)
+  const isFlea = /(^|\.)paypayfleamarket\.yahoo\.co\.jp$/i.test(parsed.hostname)
+  const filtered = isAuction
+    ? Boolean(params.get('auccat')) || parsed.pathname.startsWith('/category/list/')
+    : isFlea && Boolean(params.get('categoryIds'))
+  if (!filtered) return null
+
+  // ヤフオクの取り込みに混ざるフリマの商品は階層が別なので見ない。
+  // フリマの検索結果にあるヤフオク出品はフリマの階層を持つのでそのまま使う
+  const paths = products
+    .filter((p) => isFlea || (p.sourceUrl ?? '').includes(parsed.hostname))
+    .map((p) => p.categoryPath ?? (p.rawData as { categoryPath?: string[] } | null | undefined)?.categoryPath ?? [])
+    .filter((path) => path.length > 0)
+  if (paths.length === 0) return null
+  const common = paths.reduce((prefix, path) => {
+    let i = 0
+    while (i < prefix.length && prefix[i] === path[i]) i += 1
+    return prefix.slice(0, i)
+  })
+  return pathLabel(common)
+}
+
+// ゲームソフトは「機種 > タイトル(またはソフト) > ジャンル…」と分かれるので、
+// 末尾2つだと「スポーツ、その他 その他」のように機種が分からなくなる。
+function pathLabel(path: string[]): string | null {
+  const at = path.findIndex((name) => name === 'タイトル' || name === 'ソフト')
+  if (at <= 0) return path.slice(-2).join(' ') || null
+  const rest = Array.from(new Set(path.slice(at + 1)))
+  const genre = rest.length > 0 ? `(${rest.join('・')})` : ''
+  return `${path[at - 1]} ソフト${genre}`
 }
