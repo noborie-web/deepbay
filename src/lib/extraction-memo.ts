@@ -31,7 +31,7 @@ const STATUS_LABELS: Record<string, string> = {
   trading: '取引中',
 }
 
-export function buildExtractionMemo(url: string): string | null {
+export function buildExtractionMemo(url: string, categoryLabel?: string | null): string | null {
   if (!/^https?:\/\//i.test(url)) return null
   let parsed: URL
   try {
@@ -39,7 +39,7 @@ export function buildExtractionMemo(url: string): string | null {
   } catch {
     return null
   }
-  if (/(^|\.)mercari\.com$/i.test(parsed.hostname)) return buildMercariMemo(parsed.searchParams)
+  if (/(^|\.)mercari\.com$/i.test(parsed.hostname)) return buildMercariMemo(parsed.searchParams, categoryLabel)
   if (/(^|\.)auctions\.yahoo\.co\.jp$/i.test(parsed.hostname)) return buildYahooAuctionMemo(parsed.searchParams)
   if (/(^|\.)paypayfleamarket\.yahoo\.co\.jp$/i.test(parsed.hostname)) return buildYahooFleaMemo(parsed)
   return null
@@ -104,9 +104,10 @@ function finish(parts: string[]): string | null {
   return memo.length > MAX_MEMO_LENGTH ? `${memo.slice(0, MAX_MEMO_LENGTH - 1)}…` : memo
 }
 
-function buildMercariMemo(params: URLSearchParams): string | null {
-
+function buildMercariMemo(params: URLSearchParams, categoryLabel?: string | null): string | null {
   const parts: string[] = []
+  // 同じ条件でカテゴリだけ違うリストを見分けられるよう、先頭に置く
+  if (categoryLabel) parts.push(categoryLabel)
 
   const keyword = clean(params.get('keyword'))
   if (keyword) parts.push(keyword)
