@@ -6,7 +6,7 @@ import { adjustedJpyRate, loadPricingModel } from '@/lib/inventory-pricing'
 import { calcProfit, DEFAULT_AUTO_PRICING, validateProfitParams } from '@/lib/pricing'
 import { matchesVeroBrandInTitle } from '@/lib/product-exclusion'
 import { buildExtractionName } from '@/lib/extraction-name'
-import { buildExtractionMemo } from '@/lib/extraction-memo'
+import { buildExtractionMemo, yahooCategoryLabel } from '@/lib/extraction-memo'
 import { fetchMercariCategoryLabel } from '@/lib/mercari-category-label'
 
 interface AutoPricingSetting {
@@ -928,7 +928,8 @@ export async function runScrape(
     // ユーザー要望(2026-12-09): メモが空なら、メルカリの検索条件を入れる。
     const autoMemo = existingMemo.trim()
       ? null
-      : buildExtractionMemo(url, await fetchMercariCategoryLabel(url, scrapedList as Array<{ sourceItemId?: string | null }>))
+      : buildExtractionMemo(url, await fetchMercariCategoryLabel(url, scrapedList as Array<{ sourceItemId?: string | null }>)
+        ?? yahooCategoryLabel(url, scrapedList as Array<{ sourceUrl?: string; categoryPath?: string[] }>))
 
     await Promise.all([
       supabase
