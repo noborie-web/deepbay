@@ -112,8 +112,28 @@ export default function ExtractionRow({ extraction, enrichPending, onViewResult,
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [menuOpen])
 
-  function copyId() {
-    navigator.clipboard.writeText(extraction.id)
+  const [idCopied, setIdCopied] = useState(false)
+  // クリップボードAPIが使えない環境(アプリ内ブラウザ等)でもコピーできるよう、
+  // 失敗したら選択+execCommandに切り替える。コピーできたことを表示で知らせる
+  async function copyId() {
+    let ok = false
+    try {
+      await navigator.clipboard.writeText(extraction.id)
+      ok = true
+    } catch {
+      const ta = document.createElement('textarea')
+      ta.value = extraction.id
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      try { ok = document.execCommand('copy') } catch { ok = false }
+      document.body.removeChild(ta)
+    }
+    if (ok) {
+      setIdCopied(true)
+      setTimeout(() => setIdCopied(false), 1500)
+    }
   }
 
   function copyInquiryInfo() {
@@ -173,10 +193,13 @@ export default function ExtractionRow({ extraction, enrichPending, onViewResult,
       <div className="space-y-0.5 text-xs text-gray-600">
         <div className="flex items-center gap-1">
           <span className="text-gray-400">抽出ID:</span>
-          <span className="font-mono">{extraction.id.slice(0, 10)}...</span>
-          <button onClick={copyId} className="hover:text-gray-900 transition-colors">
+          <span className="font-mono cursor-pointer select-all" title={`${extraction.id}(クリックでコピー)`} onClick={copyId}>
+            {extraction.id.slice(0, 10)}...
+          </span>
+          <button onClick={copyId} title="抽出IDをコピー" className="hover:text-gray-900 transition-colors">
             <Copy size={11} />
           </button>
+          {idCopied && <span className="text-green-600">コピーしました</span>}
         </div>
         {/* ユーザー要望(2026-09-26): 出品アカウントを2つ使い分けるので、どの
             セラー・どのサイト向けの抽出かを一覧で見分けられるようにする */}
