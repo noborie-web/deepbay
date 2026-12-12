@@ -1,4 +1,5 @@
 // 現在は監視モードです。eBay商品の自動取り下げ・価格変更は実行しません。
+import { reviveDeletedProducts } from '@/lib/revive-deleted-products'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createServiceClient } from '@supabase/supabase-js'
@@ -137,6 +138,8 @@ export async function POST(req: NextRequest) {
       error: `商品の照会に失敗したため取り込みを中止しました（既存の在庫管理は変更していません）: ${message}`,
     }, { status: 500 })
   }
+
+  await reviveDeletedProducts(db, user.id, productIds)
 
   const productLookup = new Map<string, string>()
   for (const chunk of chunked(productIds)) {

@@ -47,6 +47,26 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  // 削除した商品は控えから仕入先を返す(2026-12-12)
+  if (directProductId) {
+    const { data: archived, error: archiveError } = await db
+      .from('deleted_products')
+      .select('data')
+      .eq('user_id', user.id)
+      .eq('id', directProductId)
+      .maybeSingle()
+    if (archiveError) return NextResponse.json({ error: archiveError.message }, { status: 500 })
+    const row = archived?.data as { source_url?: string; original_title?: string } | undefined
+    if (row?.source_url) {
+      return NextResponse.json({
+        found: true,
+        source_url: row.source_url,
+        title: row.original_title ?? null,
+        product_id: directProductId,
+      })
+    }
+  }
+
   // ユーザー報告(2026-10-08): 売れた商品のDBK-IDが「見つかりませんでした」に
   // なった。出品終了時に対応表を消していたため、売却後は記録が残らなかった。
   // 終了した出品の履歴(inventory_ended_listings)からも辿れるようにする。
