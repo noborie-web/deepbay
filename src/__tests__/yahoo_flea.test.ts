@@ -254,3 +254,20 @@ ${searchCard({ id: 'g111', title: 'オークション商品A(フリマ側にも�
     expect(fetched.some(u => u.includes('paypayfleamarket'))).toBe(false)
   })
 })
+
+describe('カテゴリ一覧URL(/category/…)', () => {
+  it('抽出対象として受け付け、末尾のカテゴリIDでAPIを呼ぶ', async () => {
+    const { YahooFleaScraper, buildYahooFleaSearchApiUrl } = await import('../lib/scrapers/yahoo_flea')
+    const url = 'https://paypayfleamarket.yahoo.co.jp/category/2511/2161/16899?open=1&minPrice=1000'
+    expect(new YahooFleaScraper().matches(url)).toBe(true)
+    const u = new URL(buildYahooFleaSearchApiUrl(url, 0))
+    expect(u.searchParams.has('query')).toBe(false)
+    expect(u.searchParams.get('genreCategoryIds')).toBe('16899')
+    expect(u.searchParams.get('minPrice')).toBe('1000')
+  })
+
+  it('キーワード無しの /search?… も受け付ける', async () => {
+    const { YahooFleaScraper } = await import('../lib/scrapers/yahoo_flea')
+    expect(new YahooFleaScraper().matches('https://paypayfleamarket.yahoo.co.jp/search?categoryIds=1,2')).toBe(true)
+  })
+})

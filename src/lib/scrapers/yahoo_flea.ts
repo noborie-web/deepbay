@@ -25,7 +25,8 @@ import { fetchWithRetry, mapThrottled, RateLimitedError } from './throttled-fetc
 //           「商品の情報」表(th/td)に 商品の状態・発送までの日数・カテゴリ、
 //           出品者は a[href^="/user/"] と評価数「（56）」)
 
-const SEARCH_URL_PATTERN = /paypayfleamarket\.yahoo\.co\.jp\/search\//
+// 検索(/search/キーワード, /search?…)とカテゴリ一覧(/category/親ID/子ID…)を一覧として扱う
+const SEARCH_URL_PATTERN = /paypayfleamarket\.yahoo\.co\.jp\/(?:search(?:[/?#]|$)|category\/\d)/
 const ITEM_URL_PATTERN = /paypayfleamarket\.yahoo\.co\.jp\/item\/([a-z0-9]+)/
 const DEFAULT_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 const PAGE_SIZE = 100
@@ -261,7 +262,8 @@ export interface YahooFleaSearchApiItem {
 
 export function buildYahooFleaSearchApiUrl(searchUrl: string, offset: number, results = SEARCH_API_PAGE_SIZE): string {
   const src = new URL(searchUrl)
-  const keyword = decodeURIComponent(src.pathname.replace(/^\/search\//, '')).trim()
+  const isCategory = /^\/category\//.test(src.pathname)
+  const keyword = isCategory ? '' : decodeURIComponent(src.pathname.replace(/^\/search\/?/, '')).trim()
   const api = new URL(`${ORIGIN}/api/v1/search`)
   api.searchParams.set('results', String(results))
   api.searchParams.set('offset', String(offset))
@@ -274,7 +276,9 @@ export function buildYahooFleaSearchApiUrl(searchUrl: string, offset: number, re
   const conditions = src.searchParams.get('conditions')
   if (conditions) api.searchParams.set('itemConditions', conditions)
   // 検索ページのcategoryIdsは階層のID列(例: 2511,2161,16899,16904,16908)。APIは末尾のIDだけを使う
-  const categoryIds = src.searchParams.get('categoryIds')
+  const categoryIds = isCategory
+    ? src.pathname.replace(/^\/category\//, '').split('/').filter(v => /^\d+$/.test(v)).join(',')
+    : src.searchParams.get('categoryIds')
   if (categoryIds) {
     const leaf = categoryIds.split(',').map(v => v.trim()).filter(Boolean).pop()
     if (leaf) api.searchParams.set('genreCategoryIds', leaf)
