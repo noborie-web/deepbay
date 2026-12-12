@@ -195,7 +195,7 @@ export function yahooCategoryLabel(
   const isFlea = /(^|\.)paypayfleamarket\.yahoo\.co\.jp$/i.test(parsed.hostname)
   const filtered = isAuction
     ? Boolean(params.get('auccat')) || parsed.pathname.startsWith('/category/list/')
-    : isFlea && Boolean(params.get('categoryIds'))
+    : isFlea && (Boolean(params.get('categoryIds')) || parsed.pathname.startsWith('/category/'))
   if (!filtered) return null
 
   // ヤフオクの取り込みに混ざるフリマの商品は階層が別なので見ない。

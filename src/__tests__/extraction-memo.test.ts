@@ -45,3 +45,13 @@ describe('buildExtractionMemo', () => {
     expect(memo?.endsWith('…')).toBe(true)
   })
 })
+
+describe('フリマのカテゴリ一覧URLのメモ', () => {
+  it('/category/ のURLでもカテゴリ名が付く', async () => {
+    const { yahooCategoryLabel } = await import('../lib/extraction-memo')
+    const label = yahooCategoryLabel('https://paypayfleamarket.yahoo.co.jp/category/2511/2161', [
+      { rawData: { categoryPath: ['ゲーム、おもちゃ', 'ゲーム'] } },
+    ])
+    expect(label).toBe('ゲーム、おもちゃ ゲーム')
+  })
+})
