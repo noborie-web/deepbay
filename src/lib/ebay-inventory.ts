@@ -478,7 +478,13 @@ export interface KnownListingFetchResult {
   // 残らなかった(result_summary が空のまま failed)。
   // 一覧取得と同じく、取れたところまでで返して続きは次回に回す。
   truncated?: boolean
+  // eBayが出品単位のエラーを返して照会できなかったItemID(終了扱いにはしない)
+  failedItemIds?: string[]
 }
+
+// 照会した全件がエラーで、これ以上の件数あるときは、出品ではなくアカウント側
+// (トークン失効など)の問題とみなして失敗にする。
+const ALL_FAILED_THROW_MIN = 5
 
 export interface EndedListingInfo {
   ebayItemId: string
@@ -672,6 +678,7 @@ export async function fetchListingsByItemIds(
     if (options.signal?.aborted) abortForCaller()
     let next = 0
     let timedOut = false
+    const itemErrors: Array<{ itemId: string; error: Error }> = []
     // 結果の順序を照会順に揃えるため、indexで受ける
     const results: Array<GetItemParseResult> = []
     await Promise.all(Array.from({ length: Math.min(concurrency, uniqueIds.length) }, async () => {
@@ -682,6 +689,14 @@ export async function fetchListingsByItemIds(
         } catch (error) {
           // 時間切れは取れたところまでで返す(捨てると1件も進まない)。
           // 呼び出し上限など他の失敗は、これまでどおり呼び出し側へ返す。
+          // 本番で確認した不具合(2026-12-12): ポリシー違反で非表示の出品1件の
+          // エラーが、セラーの同期全体を失敗させ続けた。出品単位のエラーは
+          // その1件だけ飛ばす。
+          if (error instanceof Error && error.message.startsWith('eBay GetItem error (')) {
+            console.warn('[ebay-inventory] skip item:', error.message)
+            itemErrors.push({ itemId: uniqueIds[index], error })
+            continue
+          }
           if (!isTotalTimeout(error)) throw error
           timedOut = true
           next = uniqueIds.length
@@ -689,6 +704,9 @@ export async function fetchListingsByItemIds(
         }
       }
     }))
+    if (itemErrors.length >= ALL_FAILED_THROW_MIN && results.every(result => result === undefined)) {
+      throw itemErrors[0].error
+    }
     uniqueIds.forEach((id, index) => {
       const result = results[index]
       // 時間切れで照会まで届かなかったItemID。終了扱いにすると、生きている
@@ -704,7 +722,10 @@ export async function fetchListingsByItemIds(
       }
       else if (result) items.push(result)
     })
-    return { items, endedItemIds, endedListings, truncated: timedOut }
+    return {
+      items, endedItemIds, endedListings, truncated: timedOut,
+      ...(itemErrors.length > 0 ? { failedItemIds: itemErrors.map(e => e.itemId) } : {}),
+    }
   } catch (error) {
     if (!totalController.signal.aborted) totalController.abort(error)
     throw error
