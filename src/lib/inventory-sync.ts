@@ -1,3 +1,4 @@
+import { reviveDeletedProducts } from '@/lib/revive-deleted-products'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { EbayCallLimitError, fetchActiveListingsBatch, fetchAllActiveListings, fetchListingsByItemIds, scanSellerListByStartTime, scanSellerListBySkus, SELLER_LIST_MAX_RANGE_MS } from './ebay-inventory'
 import type { EndedListingInfo } from './ebay-inventory'
@@ -140,6 +141,8 @@ export async function storeInventoryListings(
     uniqueListings.map(listing => extractProductIdFromCustomLabel(listing.customLabel)).filter((id): id is string => id !== null),
   ))
   const ebayItemIds = Array.from(new Set(uniqueListings.map(listing => listing.ebayItemId).filter(Boolean)))
+
+  await reviveDeletedProducts(db, userId, productIds)
 
   const productLookup = new Map<string, string>()
   const sourceProductLookup = new Map<string, Set<string>>()
