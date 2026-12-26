@@ -1,9 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { checkSupplierListings, normalizePriceChangeFilter, type SupplierCheckResult } from '@/lib/inventory-supplier-check'
 import { createInventoryTokenResolver } from '@/lib/inventory-token-resolver'
-import { flushEbayCallCounts } from '@/lib/ebay-call-counter'
+import { flushEbayCallCounts, remainingEbayCalls } from '@/lib/ebay-call-counter'
 import { resolveDelistEligibility } from '@/lib/inventory-delist'
-import { reviseInventoryStatusBatch } from '@/lib/ebay-actions'
+import { isEndedItemError, reviseInventoryStatusBatch } from '@/lib/ebay-actions'
 import { markListingsDelisted, markListingsRestored } from '@/lib/inventory-sync'
 import { summarizeInventoryActionRun } from '@/lib/inventory-run'
 import { selectAllRows, selectInChunks } from '@/lib/db-chunk'
@@ -154,6 +154,17 @@ export async function runQuickSupplierCheck(
           list.push({ itemId: l.ebay_item_id as string, quantity: 0, siteId: (l.site_id as string | null) ?? 'US' })
           entriesBySeller.set(key, list)
         }
+        // 送る前に頭を抑える(2026-12-26: 上限超過のまま毎回全件を再送して、
+        // 1日14,000〜31,000回を使い切り、同期まで巻き込まれた)。残り枠が無ければ
+        // 次回に回し、あっても枠を超える分は送らない。
+        const reviseBudget = await remainingEbayCalls(db, userId, { callName: 'ReviseInventoryStatus' })
+        let budgetLeft = reviseBudget
+        for (const [sellerAccountId, list] of entriesBySeller) {
+          const keep = list.slice(0, budgetLeft)
+          budgetLeft -= keep.length
+          if (keep.length === 0) entriesBySeller.delete(sellerAccountId)
+          else entriesBySeller.set(sellerAccountId, keep)
+        }
         const entries = Array.from(entriesBySeller.values()).flat()
         if (entries.length > 0) {
           const delistResults: Array<{ itemId: string; success: boolean; error?: string }> = []
@@ -162,7 +173,8 @@ export async function runQuickSupplierCheck(
             if (!token) continue
             delistResults.push(...(await reviseInventoryStatusBatch(token, sellerEntries)).results)
           }
-          await markListingsDelisted(db, userId, delistResults.filter(r => r.success).map(r => r.itemId))
+          // 終了済みの出品は何度送っても失敗するので、取り下げ済みとして記録する
+          await markListingsDelisted(db, userId, delistResults.filter(r => r.success || isEndedItemError(r.error)).map(r => r.itemId))
           const run = summarizeInventoryActionRun(delistResults)
           const items = delistResults.map(r => ({ ebay_item_id: r.itemId, action: 'Revise', reason: 'sold_out', success: r.success, error: r.error ?? null }))
           await db.from('inventory_runs').insert({

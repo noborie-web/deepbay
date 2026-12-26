@@ -118,6 +118,15 @@ export async function revisePrice(
 // ため4件ずつまとめ、さらに数リクエストを並行して送ることで、同じ時間で
 // 10倍以上の件数を処理する。まとめたリクエストがエラーになった場合は、
 // どの商品が失敗したかを特定するため1件ずつ送り直す。
+export function isCallLimitError(message: string | undefined | null): boolean {
+  return /exceeded usage limit|call limit|exceeded the number of calls/i.test(message ?? '')
+}
+
+// 終了済みの出品は何度送っても失敗する。取り下げ済みとして扱ってよい。
+export function isEndedItemError(message: string | undefined | null): boolean {
+  return /not allowed to revise an ended item/i.test(message ?? '')
+}
+
 export interface InventoryStatusEntry {
   itemId: string
   price?: number
@@ -193,13 +202,20 @@ export async function reviseInventoryStatusBatch(
   }
   const results: EbayActionResult[] = []
   let deferred = 0
+  let callLimited = false
   let next = 0
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_REVISE_CONCURRENCY))
   await Promise.all(Array.from({ length: Math.min(concurrency, chunks.length) }, async () => {
     while (next < chunks.length) {
       const chunk = chunks[next++]
       if (options.deadlineMs !== undefined && Date.now() > options.deadlineMs) { deferred += chunk.length; continue }
-      results.push(...await reviseInventoryStatusChunk(accessToken, chunk))
+      // 本番で確認した不具合(2026-12-26): 呼び出し上限に達した後も全件を送り続け、
+      // 失敗した分を15分ごとに再送して、1日14,000〜31,000回(平常は128〜399回)を
+      // 消費していた。上限エラーが返ったら残りは送らず、次回に回す。
+      if (callLimited) { deferred += chunk.length; continue }
+      const chunkResults = await reviseInventoryStatusChunk(accessToken, chunk)
+      if (chunkResults.some(r => !r.success && isCallLimitError(r.error))) callLimited = true
+      results.push(...chunkResults)
     }
   }))
   return { results, deferred }

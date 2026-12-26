@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   inserts: [] as Array<Record<string, unknown>>,
   settingsRows: [] as Array<Record<string, unknown>>,
   zeroListings: [] as Array<{ ebay_item_id: string }>,
+  remaining: vi.fn(async (..._args: unknown[]) => 1000),
 }))
 
 vi.mock('@supabase/supabase-js', () => ({
@@ -47,7 +48,15 @@ vi.mock('@/lib/inventory-supplier-check', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/inventory-supplier-check')>()),
   checkSupplierListings: mocks.check,
 }))
-vi.mock('@/lib/ebay-actions', () => ({ reviseInventoryStatusBatch: mocks.revise }))
+vi.mock('@/lib/ebay-actions', () => ({
+  reviseInventoryStatusBatch: mocks.revise,
+  isEndedItemError: (message?: string | null) => /not allowed to revise an ended item/i.test(message ?? ''),
+}))
+// 取り下げに使える残り枠(上限対策)。ここでは十分にある状態にする
+vi.mock('@/lib/ebay-call-counter', () => ({
+  flushEbayCallCounts: vi.fn(async () => {}),
+  remainingEbayCalls: (...args: unknown[]) => mocks.remaining(...args),
+}))
 vi.mock('@/lib/inventory-sync', () => ({ markListingsDelisted: mocks.markDelisted }))
 vi.mock('@/lib/inventory-auth', () => ({
   resolveInventoryAccessToken: mocks.resolveToken,
@@ -62,6 +71,7 @@ describe('GET /api/cron/flea-check', () => {
     mocks.zeroListings.length = 0
     mocks.settingsRows = [{ user_id: 'u1', ebay_token: 't', auto_delist: true, delist_on_sold_out: true, delist_by_age_enabled: false, days_until_delist: 29 }]
     mocks.check.mockReset()
+    mocks.remaining.mockReset().mockResolvedValue(1000)
     mocks.revise.mockReset().mockResolvedValue({ results: [{ itemId: '111', success: true }], deferred: 0 })
   })
   afterEach(() => { process.env.CRON_SECRET = originalSecret })
@@ -77,6 +87,15 @@ describe('GET /api/cron/flea-check', () => {
     expect(mocks.check).toHaveBeenCalledWith(expect.anything(), 'u1', 12, expect.objectContaining({ sourceSite: 'yahoo_flea' }))
     expect(mocks.revise).toHaveBeenCalledWith('token', [{ itemId: '111', quantity: 0, siteId: 'US' }])
     expect(mocks.inserts.map(r => r.run_type)).toEqual(['flea_check', 'auto_delist'])
+  })
+
+  it('取り下げに使える残り枠が無いときは送らない(上限超過の再送で枠を使い切らない)', async () => {
+    mocks.remaining.mockResolvedValue(0)
+    mocks.check.mockResolvedValue({ total: 12, available: 11, unavailable: 1, skipped: 0, failed: 0, price_recalculated: 0, title_changed: 0, rate_limited: 0, items: [] })
+    mocks.zeroListings.push({ ebay_item_id: '111' })
+    const { GET } = await import('@/app/api/cron/flea-check/route')
+    await GET(req())
+    expect(mocks.revise).not.toHaveBeenCalled()
   })
 
   it('変化が無い回は履歴を残さず、取り下げも行わない', async () => {
