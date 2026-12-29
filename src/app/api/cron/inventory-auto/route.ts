@@ -40,6 +40,10 @@ const SYNC_FETCH_BUDGET_MS = 300_000
 // よい件数。eBayの1日の上限は5,000回で、最悪4枠すべてで先頭に回っても
 // 2,000回に収まる。
 const SYNC_MAX_ITEM_LOOKUPS_PER_RUN = 500
+// 同期が手を付けずに残す、取り下げ(ReviseInventoryStatus)用の枠。
+// 平常は1日128〜400回、多い日でも700回台なので、余裕を見て1,000回。
+// 環境変数 EBAY_SYNC_RESERVE_FOR_DELIST で変えられる。
+const SYNC_RESERVE_FOR_DELIST = Number(process.env.EBAY_SYNC_RESERVE_FOR_DELIST ?? 1000)
 // 本番で起きた事故(2026-10-24): 個別照会が1日3,520回に達して上限を超え、
 // 価格改定1,282件のうち954件が失敗した。#328 で一覧取得が使えないセラーを
 // 個別照会に回したことで、Kakehashiの管理出品がすべて1件1回の照会になるため、
@@ -373,9 +377,16 @@ export async function GET(req: NextRequest) {
             maxItemLookupsPerRun: SYNC_MAX_ITEM_LOOKUPS_PER_RUN,
             // eBayの1日の残り回数。セラーごとに読み直す(直前のセラーが使った
             // 分は flushEbayCallCounts で反映済み)。
-            // 同期が使うのは GetItem。価格改定(ReviseInventoryStatus)とは
-            // eBay側の枠が別なので、GetItem の残量だけを見る。
-            maxEbayCallsThisRun: await remainingEbayCalls(db, userId, { callName: 'GetItem' }),
+            // 本番で確認した不具合(2026-12-28〜29): eBayの1日の枠(5,000回)は
+            // GetItem・ReviseInventoryStatus など Trading API の呼び出し全部で
+            // 共有されていた(アプリ全体の残りが全呼び出しで同じ値になる)。
+            // 同期が残りを使い切ると、売り切れ品の取り下げが枠切れで失敗した
+            // (毎日、枠が戻る17時JSTの直前)。取り下げ用に SYNC_RESERVE_FOR_DELIST
+            // 回分を必ず残し、同期にはその残りだけを使わせる。
+            maxEbayCallsThisRun: await remainingEbayCalls(db, userId, {
+              callName: 'GetItem',
+              reserved: SYNC_RESERVE_FOR_DELIST,
+            }),
             cursorItemId: account ? account.inventory_sync_cursor_item_id : (settings.sync_cursor_item_id ?? null),
             sellerAccountId: account?.id ?? null,
             sellerSiteIds: account?.listing_site_ids ?? null,

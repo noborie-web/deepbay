@@ -7,6 +7,7 @@ const mockResolveAccessToken = vi.fn()
 const mockResolveSellerAccountToken = vi.fn()
 const mockSyncInventoryListings = vi.fn()
 const mockCheckSupplierListings = vi.fn()
+const mockRemainingEbayCalls = vi.fn(async (..._args: unknown[]) => 4_000)
 const mockRunInsert = vi.fn()
 const mockRunUpdate = vi.fn()
 const mockListingQueryCalls: Array<[string, ...unknown[]]> = []
@@ -107,7 +108,7 @@ vi.mock('@supabase/supabase-js', () => ({
 vi.mock('@/lib/ebay-call-counter', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/ebay-call-counter')>()),
   flushEbayCallCounts: vi.fn(async () => {}),
-  remainingEbayCalls: vi.fn(async () => 4_000),
+  remainingEbayCalls: mockRemainingEbayCalls,
 }))
 vi.mock('@/lib/inventory-sync', () => ({
   syncKnownInventoryListings: mockSyncInventoryListings,
@@ -188,6 +189,9 @@ describe('GET /api/cron/inventory-auto', () => {
     // eBayの1日の上限(5,000回)を超えた事故(2026-10-24)を受けて、直近5時間に
     // 取得済みの出品は再照会しない・個別確認は60件までに抑える。
     expect(mockSyncInventoryListings).toHaveBeenCalledWith(expect.anything(), 'user-1', 'access-token', { fetchTotalTimeoutMs: 300_000, discoveryTimeBudgetMs: 150_000, getItemConcurrency: 8, maxItemsPerRun: 800, maxItemLookupsPerRun: 500, maxEbayCallsThisRun: 4_000, cursorItemId: null, sellerAccountId: null, sellerSiteIds: null, bulkRefresh: true, ownsUnassignedProducts: true, skipFetchedWithinMs: 5 * 60 * 60 * 1000, maxMissingChecksPerRun: 60, siteStartIndex: expect.any(Number) })
+    // eBayの1日の枠は呼び出し全部で共有される(2026-12-28〜29)。同期が使い切ると
+    // 売り切れ品の取り下げが枠切れで失敗するので、取り下げ用に1,000回を残して数える。
+    expect(mockRemainingEbayCalls).toHaveBeenCalledWith(expect.anything(), 'user-1', { callName: 'GetItem', reserved: 1000 })
     expect(mockCheckSupplierListings).toHaveBeenCalledWith(expect.anything(), 'user-1', 500, { timeBudgetMs: 150_000, priceChangeFilter: { direction: 'any', thresholdRate: 1 }, delistOnTitleChange: true, delistOnUnverified: true, unverifiedDelistHours: 24 })
     expect(mockSyncInventoryListings.mock.invocationCallOrder[0]).toBeLessThan(
       mockCheckSupplierListings.mock.invocationCallOrder[0],
