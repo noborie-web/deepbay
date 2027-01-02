@@ -4,6 +4,8 @@ import { NextRequest } from 'next/server'
 const mocks = vi.hoisted(() => ({
   revise: vi.fn(),
   inserts: [] as Array<Record<string, unknown>>,
+  staleFixes: [] as Array<Record<string, unknown>>,
+  flush: vi.fn(async () => {}),
   settings: [] as Array<Record<string, unknown>>,
   settingsError: null as { message: string } | null,
   queryCalls: [] as Array<[string, ...unknown[]]>,
@@ -13,7 +15,7 @@ vi.mock('@/lib/inventory-revise-price', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/inventory-revise-price')>()),
   runRevisePriceForUser: mocks.revise,
 }))
-vi.mock('@/lib/ebay-call-counter', () => ({ flushEbayCallCounts: vi.fn(async () => {}) }))
+vi.mock('@/lib/ebay-call-counter', () => ({ flushEbayCallCounts: mocks.flush }))
 vi.mock('@supabase/supabase-js', () => ({
   createClient: vi.fn(() => ({
     from: vi.fn((table: string) => {
@@ -29,9 +31,20 @@ vi.mock('@supabase/supabase-js', () => ({
             }
             return res
           }),
-          update: vi.fn((row: Record<string, unknown>) => ({
-            eq: async () => { Object.assign(mocks.inserts[mocks.inserts.length - 1], row); return { error: null } },
-          })),
+          update: vi.fn((row: Record<string, unknown>) => {
+            // 止まった記録の修正: .eq().eq().eq().lt() の形。完了時: .eq() の形
+            const chain: Record<string, unknown> = {
+              eq: vi.fn(() => chain),
+              lt: vi.fn(async () => { mocks.staleFixes.push(row); return { error: null } }),
+              then: (resolve: (v: unknown) => void) => {
+                if (row.status !== 'failed' || !String(row.error_message).includes('強制終了により')) {
+                  Object.assign(mocks.inserts[mocks.inserts.length - 1], row)
+                }
+                resolve({ error: null })
+              },
+            }
+            return chain
+          }),
         }
       }
       const chain: Record<string, unknown> = {}
@@ -57,6 +70,8 @@ describe('GET /api/cron/revise-price', () => {
     process.env.NEXT_PUBLIC_SUPABASE_URL = 'http://localhost'
     process.env.SUPABASE_SERVICE_ROLE_KEY = 'key'
     mocks.inserts.length = 0
+    mocks.staleFixes.length = 0
+    mocks.flush.mockClear()
     mocks.queryCalls.length = 0
     mocks.settingsError = null
     mocks.settings = [{ user_id: 'u1', auto_revise_price: true }]
@@ -65,6 +80,21 @@ describe('GET /api/cron/revise-price', () => {
       status: 'completed',
       errorMessage: null,
     })
+  })
+
+  it('running のまま残った古い記録を失敗に直してから実行する', async () => {
+    const { GET } = await import('@/app/api/cron/revise-price/route')
+    await GET(request())
+    expect(mocks.staleFixes).toHaveLength(1)
+    expect(mocks.staleFixes[0]).toMatchObject({ status: 'failed' })
+  })
+
+  it('価格改定が例外で落ちても、送った回数を書く', async () => {
+    mocks.revise.mockRejectedValue(new Error('boom'))
+    const { GET } = await import('@/app/api/cron/revise-price/route')
+    await GET(request())
+    expect(mocks.flush).toHaveBeenCalled()
+    expect(mocks.inserts[0]).toMatchObject({ status: 'failed', error_message: 'boom' })
   })
 
   it('CRON_SECRET が違えば実行しない', async () => {
