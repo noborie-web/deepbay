@@ -38,6 +38,7 @@ vi.mock('@/lib/inventory-site-pricing', async (importOriginal) => ({
 vi.mock('@/lib/ebay-call-counter', () => ({
   EBAY_RESERVED_CALLS: 0,
   remainingEbayCalls: vi.fn(async () => 1000),
+  flushEbayCallCounts: vi.fn(async () => {}),
 }))
 
 import { runRevisePriceForUser } from '@/lib/inventory-revise-price'
