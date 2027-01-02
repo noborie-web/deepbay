@@ -10,7 +10,7 @@ import { adjustedJpyRate, loadPricingModel, sitePriceAdjustment } from '@/lib/in
 import { applyRevisedPrices, dropEndedListings } from '@/lib/inventory-sync'
 import { isDeletedListingError, summarizeInventoryActionRun } from '@/lib/inventory-run'
 import { fetchListingsByItemIds } from '@/lib/ebay-inventory'
-import { remainingEbayCalls } from '@/lib/ebay-call-counter'
+import { flushEbayCallCounts, remainingEbayCalls } from '@/lib/ebay-call-counter'
 
 // ---------------------------------------------------------------------------
 // 価格改定。
@@ -29,7 +29,17 @@ import { remainingEbayCalls } from '@/lib/ebay-call-counter'
 // ---------------------------------------------------------------------------
 
 /** eBayへの送信に使ってよい時間。残りは次回に持ち越す */
-export const REVISE_PRICE_TIME_BUDGET_MS = 240_000
+// 2027-01-02: 240秒だと、送信のあとの片付け・書き戻しで300秒の上限を超えて
+// 強制終了される回があった(記録が running のまま残り、回数も書かれない)。
+// 後半の作業の分を見込んで200秒にする。
+export const REVISE_PRICE_TIME_BUDGET_MS = 200_000
+
+/** 送信の時間予算を過ぎてから、削除済み出品の確認に入ってよい猶予 */
+const CLEANUP_GRACE_MS = 30_000
+
+// 取り下げ・同期のために価格改定が手を付けずに残す枠。eBayの枠(Trading API)は
+// 呼び出し名ごとではなく全体で共有されるため、価格改定が使い切ると同期・取り下げが止まる。
+const REVISE_RESERVE_FOR_DELIST = Number(process.env.EBAY_REVISE_RESERVE_FOR_DELIST ?? 1000)
 
 export interface RevisePriceSummary {
   total: number
@@ -155,13 +165,13 @@ export async function runRevisePriceForUser(
 
   // eBayの1日の枠に収まる分だけ送る。使い切ってから失敗すると、その日の
   // 同期・取り下げ(売り切れ検知)まで道連れになる。
-  // 価格改定が使うのは ReviseInventoryStatus。同期(GetItem)とはeBay側の枠が
-  // 別なので、その残量だけを見る。
+  // eBayの枠(5,000回/日)は Trading API 全体で共有される(2026-12実測)。
+  // 取り下げ・同期のために REVISE_RESERVE_FOR_DELIST を残す。
   //
   // 本番で確認した不具合(2026-11-08): 11/6に 2,109回(平常の5〜16倍)まで送って
   // 枠を使い切り、同期まで巻き添えで失敗していた。
   const budget = options.maxCalls
-    ?? await remainingEbayCalls(db, userId, { callName: 'ReviseInventoryStatus' })
+    ?? await remainingEbayCalls(db, userId, { callName: 'ReviseInventoryStatus', reserved: REVISE_RESERVE_FOR_DELIST })
   let deferredDailyLimit = 0
   let sendable = entries
   if (entries.length > budget) {
@@ -181,6 +191,9 @@ export async function runRevisePriceForUser(
     results.push(...batch.results)
     deferred += batch.deferred
   }
+  // 送った回数は先に書く。このあとの片付けで強制終了されても、eBayに送った分が
+  // 記録から消えないようにする。
+  await flushEbayCallCounts(db, userId)
 
   // 本番で確認した問題(2026-11-01): eBay上に無い出品(900012836561)が在庫一覧に
   // 残っていたため、価格改定が4回/日すべてこの1件で失敗し続けていた。次回の同期を
@@ -191,7 +204,8 @@ export async function runRevisePriceForUser(
   // 確かめてから外す(該当は通常0〜数件なので、呼び出し回数の負担にならない)。
   let droppedDeleted = 0
   const deletedCandidates = results.filter(r => !r.success && isDeletedListingError(r.error))
-  if (deletedCandidates.length > 0) {
+  // 時間を使い切っていたら片付けは次回に回す(強制終了で記録が残らなくなるのを避ける)
+  if (deletedCandidates.length > 0 && Date.now() < startedAt + timeBudgetMs + CLEANUP_GRACE_MS) {
     const bySeller = new Map<string | null, string[]>()
     for (const candidate of deletedCandidates) {
       const accountId = entries.find(e => e.itemId === candidate.itemId)?.sellerAccountId ?? null
