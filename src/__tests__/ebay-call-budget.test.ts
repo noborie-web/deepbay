@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { remainingEbayCalls, usedEbayCallsToday, ebayCallLimitFor, EBAY_DAILY_CALL_LIMIT, pacificDate } from '@/lib/ebay-call-counter'
 import { readFileSync } from 'fs'
+import { ENTRIES_PER_CALL_ESTIMATE } from '@/lib/inventory-revise-price'
 
 function db(rows: Array<{ count: number }> | null, error?: { message: string }) {
   const chain: Record<string, unknown> = {}
@@ -56,6 +57,16 @@ describe('呼び出し回数を減らす設定', () => {
     const src = readFileSync('src/lib/inventory-revise-price.ts', 'utf8')
     expect(src).toContain('deferred_daily_limit')
     expect(src).toContain('remainingEbayCalls')
+  })
+
+  // 枠は呼び出し回数で、ReviseInventoryStatus は1回に最大4件送る。
+  // 1件=1回で数えると、同じ枠で送れる件数が約1/4になる。
+  it('価格改定は残り回数を件数に直して比べる(1回で複数件送れる)', () => {
+    const src = readFileSync('src/lib/inventory-revise-price.ts', 'utf8')
+    expect(src).toContain('ENTRIES_PER_CALL_ESTIMATE')
+    expect(src).toContain('entries.length > sendableCount')
+    expect(ENTRIES_PER_CALL_ESTIMATE).toBeGreaterThan(1)
+    expect(ENTRIES_PER_CALL_ESTIMATE).toBeLessThanOrEqual(4)
   })
 
   it('実行記録は開始時に作る(強制終了されても残るように)', () => {
