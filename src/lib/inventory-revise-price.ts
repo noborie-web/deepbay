@@ -34,6 +34,9 @@ import { flushEbayCallCounts, remainingEbayCalls } from '@/lib/ebay-call-counter
 // 後半の作業の分を見込んで200秒にする。
 export const REVISE_PRICE_TIME_BUDGET_MS = 200_000
 
+/** 1回の呼び出しで送れる件数の見積もり(上限は4件。失敗時の送り直しを見込んで3) */
+export const ENTRIES_PER_CALL_ESTIMATE = 3
+
 /** 送信の時間予算を過ぎてから、削除済み出品の確認に入ってよい猶予 */
 const CLEANUP_GRACE_MS = 30_000
 
@@ -174,10 +177,14 @@ export async function runRevisePriceForUser(
     ?? await remainingEbayCalls(db, userId, { callName: 'ReviseInventoryStatus', reserved: REVISE_RESERVE_FOR_DELIST })
   let deferredDailyLimit = 0
   let sendable = entries
-  if (entries.length > budget) {
-    deferredDailyLimit = entries.length - budget
-    sendable = entries.slice(0, Math.max(0, budget))
-    console.warn(`[revise-price] eBayの1日の枠が残り${budget}件。${deferredDailyLimit}件は翌日に回す`)
+  // 枠は「呼び出し回数」。ReviseInventoryStatus は1回に最大4件まとめて送るので、
+  // 1件=1回で数えると送れる件数が約1/4になる(2027-01-02)。まとめ送りが失敗して
+  // 1件ずつ送り直す場合や、サイトごとの端数を見込んで、1回あたり3件で見積もる。
+  const sendableCount = Math.max(0, budget) * ENTRIES_PER_CALL_ESTIMATE
+  if (entries.length > sendableCount) {
+    deferredDailyLimit = entries.length - sendableCount
+    sendable = entries.slice(0, sendableCount)
+    console.warn(`[revise-price] eBayの1日の枠が残り${budget}回(約${sendableCount}件)。${deferredDailyLimit}件は翌日に回す`)
   }
 
   const results: Array<{ itemId: string; success: boolean; error?: string }> = []
